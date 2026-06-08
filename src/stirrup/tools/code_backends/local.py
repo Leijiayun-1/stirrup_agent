@@ -94,6 +94,11 @@ class LocalCodeExecToolProvider(CodeExecToolProvider):
             This check is specific to LocalCodeExecToolProvider since Docker and E2B
             providers are already sandboxed and absolute paths are safe within them.
         """
+        checked_cmd = cmd
+        if self._temp_dir is not None:
+            temp_dir = str(self._temp_dir.resolve())
+            checked_cmd = checked_cmd.replace(temp_dir, ".")
+
         absolute_patterns = [
             r"~/",  # ~/path - home directory shortcut
             r"/(?:home|Users|tmp|var|etc)/",  # /home/, /Users/, /tmp/, etc.
@@ -101,7 +106,7 @@ class LocalCodeExecToolProvider(CodeExecToolProvider):
             r"\$\{HOME\}/",  # ${HOME}/path
         ]
         for pattern in absolute_patterns:
-            if re.search(pattern, cmd):
+            if re.search(pattern, checked_cmd):
                 return CommandResult(
                     exit_code=1,
                     stdout="",

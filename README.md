@@ -51,6 +51,63 @@ pip install 'stirrup[docker]'   # or: uv add 'stirrup[docker]'
 pip install 'stirrup[e2b]'      # or: uv add 'stirrup[e2b]'
 pip install 'stirrup[mcp]'      # or: uv add 'stirrup[mcp]'
 pip install 'stirrup[browser]'  # or: uv add 'stirrup[browser]'
+pip install 'stirrup[agentif_oneday]'  # or: uv add 'stirrup[agentif_oneday]'
+```
+
+
+## Benchmark Evals
+
+This repo now includes two optional benchmark entrypoints:
+
+- `GDPVal` via `python -m evals.gdpval`
+- `AgentIF-OneDay` via `python -m evals.agentif_oneday`
+
+### GDPVal
+
+```bash
+uv run python -m evals.gdpval \
+  --local \
+  --task-ids-file evals/gdpval/task_lists/fast_subset.txt \
+  --output-dir ./gdpval_outputs_smoke
+```
+
+### AgentIF-OneDay
+
+`AgentIF-OneDay` expects a local dataset checkout. Point `--data-root` at the directory containing files such as
+`data.jsonl` and `Attachments/Questions`.
+
+```bash
+uv run python -m evals.agentif_oneday \
+  --suite all \
+  --data-root /path/to/agentif_oneday_data \
+  --output-dir ./agentif_oneday_outputs \
+  --model gpt-4o
+```
+
+For browser-driven tasks, install the benchmark extra first:
+
+```bash
+uv pip install -e '.[agentif_oneday]'
+```
+
+On first use, Playwright Chromium may be downloaded automatically if no local Chrome/Chromium is detected.
+
+### Unified Wrapper
+
+`scripts/autoresearch_run.py` can now target either benchmark:
+
+```bash
+uv run python scripts/autoresearch_run.py \
+  --benchmark gdpval \
+  --task-ids-file evals/gdpval/task_lists/fast_subset.txt
+```
+
+```bash
+uv run python scripts/autoresearch_run.py \
+  --benchmark agentif_oneday \
+  --data-root /path/to/agentif_oneday_data \
+  --task-ids-file /path/to/question_ids.txt \
+  --model gpt-4o
 ```
 
 ## Quick Start
