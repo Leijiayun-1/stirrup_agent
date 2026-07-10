@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
+from matrix_harness.core.contracts import TokenUsageSummary
+
 
 SCHEMA_HINTS = {
     "PlanArtifact": (
@@ -31,6 +33,15 @@ SCHEMA_HINTS = {
         '"stale_dependents": [str], "rollback_turn": int|null, '
         '"suggested_fix": [], "dispute_allowed": bool}]}'
     ),
+    "BaselinePlanArtifact": (
+        '{"plan": str, "checklist": [str], "risks": [str]}'
+    ),
+    "ReflectionArtifact": (
+        '{"reflection": str, "next_step_advice": str}'
+    ),
+    "CritiqueArtifact": (
+        '{"verdict": "pass|revise", "critique": str, "repair_instruction": str}'
+    ),
 }
 
 
@@ -44,19 +55,21 @@ class OpenAIJSONStructuredLLM:
         max_output_tokens: int | None = None,
     ) -> None:
         if not api_key and not base_url:
-            raise RuntimeError("Semantic guard LLM mode requires --api-key or OPENAI_API_KEY.")
+            raise RuntimeError("Guard/helper LLM mode requires --guard-api-key, --api-key, or OPENAI_API_KEY.")
         resolved_api_key = api_key or "EMPTY"
         try:
             from openai import AsyncOpenAI
         except ImportError as exc:
             raise RuntimeError(
-                "Semantic guard LLM mode requires the `openai` package. "
+                "Guard/helper LLM mode requires the `openai` package. "
                 "Install matrix_harness with an extra that provides openai or add openai to the environment."
             ) from exc
 
         self.client = AsyncOpenAI(api_key=resolved_api_key, base_url=base_url)
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.calls = 0
+        self.token_usage = TokenUsageSummary()
 
     async def complete_json(
         self,
@@ -92,11 +105,38 @@ class OpenAIJSONStructuredLLM:
             fallback_request = dict(request)
             fallback_request.pop("response_format", None)
             response = await self.client.chat.completions.create(**fallback_request)
+        self._record_usage(getattr(response, "usage", None))
         content = response.choices[0].message.content or "{}"
         payload = self._parse_json_object(content)
         if not isinstance(payload, Mapping):
             raise ValueError(f"{schema_name} helper returned non-object JSON.")
         return payload
+
+
+    def _record_usage(self, usage: Any) -> None:
+        self.calls += 1
+        if usage is None:
+            return
+        input_tokens = int(
+            getattr(usage, "prompt_tokens", 0)
+            or getattr(usage, "input_tokens", 0)
+            or 0
+        )
+        output_tokens = int(
+            getattr(usage, "completion_tokens", 0)
+            or getattr(usage, "output_tokens", 0)
+            or 0
+        )
+        completion_details = getattr(usage, "completion_tokens_details", None)
+        output_details = getattr(usage, "output_tokens_details", None)
+        reasoning_tokens = int(
+            getattr(completion_details, "reasoning_tokens", 0)
+            or getattr(output_details, "reasoning_tokens", 0)
+            or 0
+        )
+        self.token_usage.input += input_tokens
+        self.token_usage.output += output_tokens
+        self.token_usage.reasoning += reasoning_tokens
 
     def _parse_json_object(self, content: str) -> Any:
         try:

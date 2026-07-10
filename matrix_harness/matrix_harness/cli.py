@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from .core.files import read_ids_file
 from .core.runner import run_combo, run_sweep
@@ -28,8 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="Run one dataset/framework/guard combination.")
     _add_common_args(run_parser)
     run_parser.add_argument("--dataset", choices=["agentifoneday", "gdpval"], required=True)
-    run_parser.add_argument("--framework", choices=["stirrup", "langgraph", "openai_agents"], required=True)
-    run_parser.add_argument("--guard", choices=["off", "semantic"], required=True)
+    run_parser.add_argument("--framework", choices=["stirrup"], required=True)
+    run_parser.add_argument("--guard", choices=["off", "plan_solve", "reflexion", "critic", "semantic"], required=True)
     run_parser.add_argument("--dataset-dir", default=None)
 
     sweep_parser = subparsers.add_parser("sweep", help="Run multiple combinations.")
@@ -205,7 +206,7 @@ async def _main_async(args: argparse.Namespace) -> None:
         task_ids = (task_ids or []) + args.task_ids
 
     output_root = Path(args.output_dir).expanduser().resolve()
-    common = dict(
+    common: dict[str, Any] = dict(
         output_root=output_root,
         split=args.split,
         task_ids=task_ids,
@@ -239,9 +240,11 @@ async def _main_async(args: argparse.Namespace) -> None:
         return
 
     if args.command == "sweep":
+        frameworks = _split_csv(args.frameworks)
+        _require_stirrup_only(frameworks)
         await run_sweep(
             datasets=_split_csv(args.datasets),
-            frameworks=_split_csv(args.frameworks),
+            frameworks=frameworks,
             guards=_split_csv(args.guards),
             dataset_dirs={
                 "agentifoneday": Path(args.agentifoneday_dir).expanduser().resolve(),
@@ -252,6 +255,15 @@ async def _main_async(args: argparse.Namespace) -> None:
         return
 
     raise ValueError("Choose a subcommand: run, sweep, grade-agentif, or grade-gdpval.")
+
+
+def _require_stirrup_only(frameworks: list[str]) -> None:
+    unsupported = [item for item in frameworks if item.strip().lower().replace("-", "_") != "stirrup"]
+    if unsupported:
+        raise SystemExit(
+            "error: the final AAAI experiment plan is Stirrup-only; unsupported framework(s): "
+            + ", ".join(unsupported)
+        )
 
 
 def _dataset_dir_for_run(dataset: str, value: str | None) -> Path:

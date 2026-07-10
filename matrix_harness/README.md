@@ -1,25 +1,21 @@
 # Matrix Harness
 
-统一的 2 x 3 x 2 实验入口：
+统一实验入口；论文主对比在 Stirrup 上支持 5 个 guard 条件：
 
 ```text
 datasets:   agentifoneday | gdpval
-frameworks: stirrup | langgraph | openai_agents
-guard:      off | semantic
+framework:  stirrup
+guard:      off | plan_solve | reflexion | critic | semantic
 ```
 
 当前已经实现并验证：
 
 ```text
-agentifoneday + stirrup + guard off/semantic
-gdpval        + stirrup + guard off/semantic
-agentifoneday + langgraph + guard off/semantic
-gdpval        + langgraph + guard off/semantic
-agentifoneday + openai_agents + guard off/semantic
-gdpval        + openai_agents + guard off/semantic
+agentifoneday + stirrup + guard off/plan_solve/reflexion/critic/semantic
+gdpval        + stirrup + guard off/plan_solve/reflexion/critic/semantic
 ```
 
-其中 `langgraph` 和 `openai_agents` adapter 使用本地 `code_exec`/`finish` 工具协议，当前要求加 `--local`。`semantic` 模式会先用 LLM planner 生成任务语义计划；每次模型调用前注入 `update/task_semantic_guard` 产生的状态 patch；每轮后把模型/tool 观察反馈给 LLM extractor/auditor，自动补状态并生成 repair request。主 agent LLM 和 guard helper LLM 是两套接口：主 agent 使用 `--model`、`--api-key`、`--base-url`；guard helper 使用 `--guard-model`、`--guard-api-key`、`--guard-base-url`、`--guard-max-output-tokens`，默认指向 DeepSeek V4。
+所有方法都复现在同一个 Stirrup controlled-step loop 中。`plan_solve`、`reflexion`、`critic` 是论文 baseline 控制器；`semantic` 模式会先用 LLM planner 生成任务语义计划，每次模型调用前注入 `update/task_semantic_guard` 产生的状态 patch，每轮后把模型/tool 观察反馈给 LLM extractor/auditor，自动补状态并生成 repair request。主 agent LLM 和 guard/helper LLM 是两套接口：主 agent 使用 `--model`、`--api-key`、`--base-url`；guard helper 使用 `--guard-model`、`--guard-api-key`、`--guard-base-url`、`--guard-max-output-tokens`，默认指向 DeepSeek V4。
 
 ## 依赖
 
@@ -28,14 +24,7 @@ cd /home/leijiayun/Stirrup
 conda activate agent
 
 pip install -e update
-pip install -e "matrix_harness[stirrup,langgraph,openai-agents]"
-```
-
-本地已经在 `agent` 环境安装过：
-
-```text
-langgraph
-openai-agents
+pip install -e "matrix_harness[stirrup]"
 ```
 
 ## 运行
@@ -85,56 +74,16 @@ PYTHONPATH=update:matrix_harness python -m matrix_harness run \
   --output-dir matrix_outputs
 ```
 
-跑 Stirrup 的 baseline vs semantic：
+跑 Stirrup 的 Base/ReAct、Plan-and-Solve、Reflexion、CRITIC、TSM：
 
 ```bash
 PYTHONPATH=update:matrix_harness python -m matrix_harness sweep \
   --datasets agentifoneday,gdpval \
   --frameworks stirrup \
-  --guards off,semantic \
+  --guards off,plan_solve,reflexion,critic,semantic \
   --max-tasks 1 \
   --local \
   --output-dir matrix_outputs/smoke
-```
-
-跑完整 2 x 3 x 2 矩阵的 smoke：
-
-```bash
-PYTHONPATH=update:matrix_harness python -m matrix_harness sweep \
-  --datasets agentifoneday,gdpval \
-  --frameworks stirrup,langgraph,openai_agents \
-  --guards off,semantic \
-  --agentifoneday-dir /home/leijiayun/Stirrup/evals/dataset/agentif_oneday \
-  --gdpval-dir /home/leijiayun/Stirrup/evals/dataset/gdpval \
-  --max-tasks 1 \
-  --local \
-  --output-dir matrix_outputs/full_matrix_smoke
-```
-
-单跑 GDPVal + LangGraph + semantic：
-
-```bash
-PYTHONPATH=update:matrix_harness python -m matrix_harness run \
-  --dataset gdpval \
-  --framework langgraph \
-  --guard semantic \
-  --dataset-dir /home/leijiayun/Stirrup/evals/dataset/gdpval \
-  --task-ids-file matrix_harness/task_lists/gdpval_smoke.txt \
-  --local \
-  --output-dir matrix_outputs
-```
-
-单跑 GDPVal + OpenAI Agents SDK + semantic：
-
-```bash
-PYTHONPATH=update:matrix_harness python -m matrix_harness run \
-  --dataset gdpval \
-  --framework openai_agents \
-  --guard semantic \
-  --dataset-dir /home/leijiayun/Stirrup/evals/dataset/gdpval \
-  --task-ids-file matrix_harness/task_lists/gdpval_smoke.txt \
-  --local \
-  --output-dir matrix_outputs
 ```
 
 ## 输出结构
@@ -143,7 +92,7 @@ PYTHONPATH=update:matrix_harness python -m matrix_harness run \
 matrix_outputs/
   {dataset}/
     {framework}/
-      guard_{off|semantic}/
+      guard_{off|plan_solve|reflexion|critic|semantic}/
         runs/
           {task_id}/
             reference/

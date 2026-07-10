@@ -9,7 +9,14 @@ from typing import Any
 
 from matrix_harness.core.contracts import RunConfig, RunResult, TaskPackage, TokenUsageSummary
 from matrix_harness.core.files import collect_output_files
-from matrix_harness.guard import NoopGuardController, SemanticGuardController
+from matrix_harness.guard import (
+    CriticController,
+    GuardController,
+    NoopGuardController,
+    PlanAndSolveController,
+    ReflexionController,
+    SemanticGuardController,
+)
 
 from .shared_runtime import normalize_finish_payload
 
@@ -26,10 +33,8 @@ class StirrupAdapter:
     name = "stirrup"
 
     async def run_task(self, task: TaskPackage, config: RunConfig, task_output_dir: Path) -> RunResult:
-        if config.guard == "off":
-            return await self._run_baseline(task, config, task_output_dir)
-        if config.guard == "semantic":
-            return await self._run_guarded(task, config, task_output_dir)
+        if config.guard in {"off", "plan_solve", "reflexion", "critic", "semantic"}:
+            return await self._run_controlled(task, config, task_output_dir)
         raise ValueError(f"Unsupported guard mode for StirrupAdapter: {config.guard}")
 
     async def _run_baseline(self, task: TaskPackage, config: RunConfig, task_output_dir: Path) -> RunResult:
@@ -87,17 +92,10 @@ class StirrupAdapter:
                 error=str(exc),
             )
 
-    async def _run_guarded(self, task: TaskPackage, config: RunConfig, task_output_dir: Path) -> RunResult:
+    async def _run_controlled(self, task: TaskPackage, config: RunConfig, task_output_dir: Path) -> RunResult:
         _client, agent = _build_stirrup_agent(config)
         _require_controlled_step_api(agent)
-        guard = await SemanticGuardController.create(
-            task,
-            max_turns=config.max_turns,
-            model=config.guard_model,
-            api_key=config.guard_api_key,
-            base_url=config.guard_base_url,
-            max_output_tokens=config.guard_max_output_tokens,
-        )
+        guard = await _build_guard_controller(task, config)
         recovered_output_files: list[str] = []
         trajectory_records: list[dict[str, Any]] = []
         token_usage = TokenUsageSummary()
@@ -186,7 +184,7 @@ class StirrupAdapter:
                         session,
                         task,
                         task_output_dir,
-                        deliverables=guard.session.store.plan.deliverables,
+                        deliverables=_guard_deliverables(guard),
                     )
                     if recovered_output_files:
                         reason = "Recovered candidate deliverable after max turns without finish tool."
@@ -207,7 +205,7 @@ class StirrupAdapter:
                 dataset=task.dataset,
                 framework=self.name,
                 guard=config.guard,
-                agent_name=f"{config.agent_name_prefix}-{task.dataset}-stirrup-semantic",
+                agent_name=f"{config.agent_name_prefix}-{task.dataset}-stirrup-{config.guard}",
                 success=finish_params is not None or bool(recovered_output_files),
                 reason=reason,
                 answer_text=_build_answer_text(reason=reason, output_files=output_files),
@@ -217,7 +215,7 @@ class StirrupAdapter:
                 guard_metrics=guard.metrics(),
             )
         except Exception as exc:
-            LOGGER.exception("Stirrup guarded failed for task %s", task.task_id)
+            LOGGER.exception("Stirrup controlled run failed for task %s guard=%s", task.task_id, config.guard)
             try:
                 guard.save(task_output_dir)
             except Exception:
@@ -230,7 +228,7 @@ class StirrupAdapter:
                 dataset=task.dataset,
                 framework=self.name,
                 guard=config.guard,
-                agent_name=f"{config.agent_name_prefix}-{task.dataset}-stirrup-semantic",
+                agent_name=f"{config.agent_name_prefix}-{task.dataset}-stirrup-{config.guard}",
                 success=False,
                 reason="Task failed with an exception.",
                 answer_text=f"Task failed with an exception: {exc}",
@@ -240,6 +238,35 @@ class StirrupAdapter:
                 guard_metrics=guard.metrics(),
                 error=str(exc),
             )
+
+
+async def _build_guard_controller(task: TaskPackage, config: RunConfig) -> GuardController:
+    common = {
+        "max_turns": config.max_turns,
+        "model": config.guard_model,
+        "api_key": config.guard_api_key,
+        "base_url": config.guard_base_url,
+        "max_output_tokens": config.guard_max_output_tokens,
+    }
+    if config.guard == "off":
+        return NoopGuardController()
+    if config.guard == "plan_solve":
+        return await PlanAndSolveController.create(task, **common)
+    if config.guard == "reflexion":
+        return await ReflexionController.create(task, **common)
+    if config.guard == "critic":
+        return await CriticController.create(task, **common)
+    if config.guard == "semantic":
+        return await SemanticGuardController.create(task, **common)
+    raise ValueError(f"Unsupported guard mode for StirrupAdapter: {config.guard}")
+
+
+def _guard_deliverables(guard: GuardController) -> list[Any] | None:
+    session = getattr(guard, "session", None)
+    store = getattr(session, "store", None)
+    plan = getattr(store, "plan", None)
+    deliverables = getattr(plan, "deliverables", None)
+    return deliverables if isinstance(deliverables, list) else None
 
 
 def _build_stirrup_agent(config: RunConfig) -> tuple[Any, Any]:
@@ -617,17 +644,18 @@ def _finish_reason(finish_params: Any, recovered_output_files: list[str]) -> str
 
 def _build_finalization_prompt(task: TaskPackage, *, turn: int, max_turns: int) -> str | None:
     turns_remaining = max_turns - turn + 1
-    if turns_remaining > 10:
+    if turns_remaining > 5:
         return None
     expected = ", ".join(sorted(task.expected_output_stems))
     expected_line = f"Expected final deliverable hint: {expected}." if expected else "Use the final deliverable requested by the task."
     urgency = "This is the last turn. Call finish now with existing final deliverable path(s)." if turns_remaining == 1 else "Do not spend this turn on broad debugging or content expansion."
     return (
         "<finalization_deadline>\n"
+        "phase=delivery\n"
         f"You have {turns_remaining} turn(s) remaining before the experiment stops.\n"
         f"{expected_line}\n"
         f"{urgency}\n"
-        "Finalization phase is active: only generate/export/convert the required final file(s), "
+        "Optimization phase is over and delivery phase is active: only generate/export/convert the required final file(s), "
         "ensure the required basename and extension, verify the file(s) exist and are openable/listable, "
         "then call the finish tool with exact relative path(s). "
         "If a near-final deliverable exists, prefer renaming/copying/converting it over rebuilding content. "
@@ -652,7 +680,7 @@ async def _recover_candidate_output_files(
     task: TaskPackage,
     task_output_dir: Path,
     *,
-    deliverables: list[DeliverableSpec] | None = None,
+    deliverables: list[Any] | None = None,
 ) -> list[str]:
     exec_env = _get_session_exec_env()
     if exec_env is None or not hasattr(exec_env, "list_files") or not hasattr(exec_env, "save_output_files"):
@@ -687,7 +715,7 @@ def _rank_candidate_output_files(
     workspace_files: list[str],
     task: TaskPackage,
     *,
-    deliverables: list[DeliverableSpec] | None = None,
+    deliverables: list[Any] | None = None,
 ) -> list[str]:
     input_names = {path.name for path in task.input_files}
     candidates: list[tuple[int, str]] = []

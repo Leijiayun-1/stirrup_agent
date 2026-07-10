@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from task_semantic_guard import (
+    DeliverableSpec,
     Finding,
     FindingArtifact,
     GuardPolicy,
@@ -26,6 +27,16 @@ class StaticAuditor:
         self.artifact = artifact
 
     async def audit(self, observation: TurnObservation, store: SemanticStateStore) -> FindingArtifact:
+        return self.artifact
+
+
+class CountingAuditor:
+    def __init__(self, artifact: FindingArtifact) -> None:
+        self.artifact = artifact
+        self.calls = 0
+
+    async def audit(self, observation: TurnObservation, store: SemanticStateStore) -> FindingArtifact:
+        self.calls += 1
         return self.artifact
 
 
@@ -50,6 +61,19 @@ def _plan() -> PlanArtifact:
             )
         ],
     )
+
+
+def _deliverable_plan() -> PlanArtifact:
+    plan = _plan()
+    plan.deliverables = [
+        DeliverableSpec(
+            name="final_report.xlsx",
+            format="excel_workbook",
+            expected_paths=["final_report.xlsx"],
+            required_extensions=[".xlsx"],
+        )
+    ]
+    return plan
 
 
 class SemanticGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -264,6 +288,112 @@ class SemanticGuardTests(unittest.IsolatedAsyncioTestCase):
         session.before_turn(2)
         self.assertEqual(session.store.repair_request_count, 1)
         self.assertEqual(len(session.store.pending_repairs), 0)
+
+    async def test_finalization_phase_suppresses_repairs_and_auditor(self) -> None:
+        finding = Finding(
+            finding_id="f1",
+            rule_id="rule_currency",
+            severity="hard",
+            problem_type="invalid_calculation",
+            expected="Final cost must be calculated in INR.",
+            actual="total_cost was calculated in USD.",
+            why_it_is_wrong="The task requires INR.",
+            repair_instruction="Recompute total_cost.",
+            affected_variables=["total_cost"],
+            resolution_strategy="targeted_repair",
+        )
+        auditor = CountingAuditor(FindingArtifact(findings=[finding]))
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create a report.", max_turns=30),
+            plan=_deliverable_plan(),
+            auditor=auditor,
+            policy=GuardPolicy(
+                extractor_frequency="never",
+                auditor_frequency="every_turn",
+                finalization_turns=5,
+            ),
+        )
+
+        session.before_turn(25)
+        await session.after_turn(
+            TurnObservation(
+                turn_index=25,
+                assistant_text=(
+                    "<state_update>"
+                    '<variable name="total_cost" value="USD 1000" category="intermediate_result" source="agent"/>'
+                    "</state_update>"
+                ),
+            )
+        )
+
+        self.assertEqual(auditor.calls, 1)
+        self.assertEqual(len(session.store.pending_repairs), 1)
+
+        patch = session.before_turn(26)
+        self.assertIn("<semantic_finalization_gate>", patch.text)
+        self.assertIn("phase=delivery", patch.text)
+        self.assertIn("repair generation is disabled", patch.text)
+        self.assertNotIn("<repair_requests>", patch.text)
+        self.assertEqual(len(session.store.pending_repairs), 0)
+
+        await session.after_turn(TurnObservation(turn_index=26, assistant_text="Continuing delivery."))
+        self.assertEqual(auditor.calls, 1)
+        self.assertEqual(len(session.store.pending_repairs), 0)
+
+    async def test_finalization_delivery_status_prioritizes_format_candidate(self) -> None:
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create final_report.xlsx.", max_turns=30),
+            plan=_deliverable_plan(),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="never", finalization_turns=5),
+        )
+        session.store.record_runtime_env_state(
+            "env.generated_files",
+            {"paths": ["scratch_notes.txt", "final_report.xlsx"], "count": 2, "truncated": False},
+            written_turn=25,
+        )
+
+        patch = session.before_turn(26)
+
+        self.assertIn("<delivery_status>", patch.text)
+        self.assertIn("status=candidate_needs_finish_validation", patch.text)
+        self.assertIn("expected_extensions=.xlsx", patch.text)
+        self.assertIn("candidate_files=final_report.xlsx", patch.text)
+        self.assertIn("format_candidate_files=final_report.xlsx", patch.text)
+
+    async def test_finalization_delivery_status_rejects_validated_wrong_extension(self) -> None:
+        session = SemanticGuardSession.from_plan(
+            task=TaskSpec(description="Create final_report.xlsx.", max_turns=30),
+            plan=_deliverable_plan(),
+            policy=GuardPolicy(extractor_frequency="never", auditor_frequency="never", finalization_turns=5),
+        )
+        session.store.record_runtime_env_state(
+            "env.finish.validated_paths",
+            ["final_report.csv"],
+            written_turn=25,
+            source="finish_tool",
+        )
+
+        patch = session.before_turn(26)
+
+        self.assertIn("status=finish_validated_wrong_extension", patch.text)
+        self.assertIn("next_action=convert_or_rename_validated_file_to_required_extension_then_finish_again", patch.text)
+
+    async def test_stirrup_finalization_prompt_only_last_five_turns(self) -> None:
+        from matrix_harness.core.contracts import TaskPackage
+        from matrix_harness.frameworks.stirrup import _build_finalization_prompt
+
+        task = TaskPackage(
+            task_id="task1",
+            dataset="gdpval",
+            prompt="Create final_report.xlsx.",
+            expected_output_stems={"final_report"},
+        )
+
+        self.assertIsNone(_build_finalization_prompt(task, turn=25, max_turns=30))
+        prompt = _build_finalization_prompt(task, turn=26, max_turns=30)
+        self.assertIsNotNone(prompt)
+        self.assertIn("phase=delivery", prompt or "")
+        self.assertIn("Optimization phase is over", prompt or "")
 
     async def test_rollback_counters_are_cumulative_and_persisted(self) -> None:
         success_finding = Finding(

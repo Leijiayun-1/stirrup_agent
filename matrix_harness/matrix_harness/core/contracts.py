@@ -6,8 +6,8 @@ from typing import Any, Literal, Protocol
 
 
 DatasetName = Literal["agentifoneday", "gdpval"]
-FrameworkName = Literal["stirrup", "langgraph", "openai_agents"]
-GuardMode = Literal["off", "semantic"]
+FrameworkName = Literal["stirrup"]
+GuardMode = Literal["off", "plan_solve", "reflexion", "critic", "semantic"]
 
 
 @dataclass
@@ -23,6 +23,11 @@ class TokenUsageSummary:
 
 @dataclass
 class GuardMetrics:
+    control_patches: int = 0
+    helper_calls: int = 0
+    helper_input_tokens: int = 0
+    helper_output_tokens: int = 0
+    helper_reasoning_tokens: int = 0
     state_variables: int = 0
     planned_total: int = 0
     planned_satisfied: int = 0

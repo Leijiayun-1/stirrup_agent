@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from .controllers import GuardController, NoopGuardController, SemanticGuardController
+from .controllers import CriticController, GuardController, NoopGuardController, PlanAndSolveController, ReflexionController, SemanticGuardController
 from .structured_llm import OpenAIJSONStructuredLLM
 
-__all__ = ["GuardController", "NoopGuardController", "OpenAIJSONStructuredLLM", "SemanticGuardController"]
+__all__ = [
+    "CriticController",
+    "GuardController",
+    "NoopGuardController",
+    "OpenAIJSONStructuredLLM",
+    "PlanAndSolveController",
+    "ReflexionController",
+    "SemanticGuardController",
+]

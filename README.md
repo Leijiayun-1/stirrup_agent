@@ -7,23 +7,19 @@ It has two main pieces:
 - `update/`: the framework-independent `task_semantic_guard` module.
 - `matrix_harness/`: the experiment runner for dataset/framework/guard comparisons.
 
-Supported experiment matrix:
+Supported experiment modes:
 
 ```text
 datasets:   agentifoneday | gdpval
-frameworks: stirrup | langgraph | openai_agents
-guard:      off | semantic
+framework:  stirrup
+guard:      off | plan_solve | reflexion | critic | semantic
 ```
 
-That gives 12 runnable combinations:
+Runnable experiment coverage:
 
 ```text
-agentifoneday + stirrup       + off/semantic
-agentifoneday + langgraph     + off/semantic
-agentifoneday + openai_agents + off/semantic
-gdpval        + stirrup       + off/semantic
-gdpval        + langgraph     + off/semantic
-gdpval        + openai_agents + off/semantic
+agentifoneday + stirrup + off/plan_solve/reflexion/critic/semantic
+gdpval        + stirrup + off/plan_solve/reflexion/critic/semantic
 ```
 
 ## Setup
@@ -40,7 +36,7 @@ Install the local packages:
 
 ```bash
 pip install -e update
-pip install -e "matrix_harness[stirrup,langgraph,openai-agents]"
+pip install -e "matrix_harness[stirrup]"
 ```
 
 ## Datasets
@@ -63,25 +59,24 @@ Stirrup/
   matrix_harness/
 ```
 
-## Run A Smoke Matrix
+## Run A Stirrup Baseline Smoke
 
 ```bash
 PYTHONPATH=update:matrix_harness python -m matrix_harness sweep \
   --datasets agentifoneday,gdpval \
-  --frameworks stirrup,langgraph,openai_agents \
-  --guards off,semantic \
+  --frameworks stirrup \
+  --guards off,plan_solve,reflexion,critic,semantic \
   --agentifoneday-dir /home/leijiayun/Stirrup/evals/dataset/agentif_oneday \
   --gdpval-dir /home/leijiayun/Stirrup/evals/dataset/gdpval \
   --max-tasks 1 \
   --local \
-  --output-dir matrix_outputs/full_matrix_smoke
+  --output-dir matrix_outputs/stirrup_baseline_smoke
 ```
 
 See `matrix_harness/README.md` for detailed commands and output structure.
 
 ## Notes
 
-- `semantic` mode uses `update/task_semantic_guard` as a pluggable module. It runs an LLM planner before the task, then LLM extractor/auditor helpers after turns. The main agent LLM uses `--model/--api-key/--base-url`; guard helpers use the separate `--guard-model/--guard-api-key/--guard-base-url` interface, defaulting to DeepSeek V4 settings.
-- `off` mode is the baseline without the semantic guard.
-- `langgraph` and `openai_agents` currently require `--local`.
+- `plan_solve`, `reflexion`, and `critic` reproduce baseline control methods inside the same Stirrup controlled-step loop. `semantic` mode uses `update/task_semantic_guard` as a pluggable module. It runs an LLM planner before the task, then LLM extractor/auditor helpers after turns. The main agent LLM uses `--model/--api-key/--base-url`; guard helpers use the separate `--guard-model/--guard-api-key/--guard-base-url` interface, defaulting to DeepSeek V4 settings.
+- `off` mode is Base/ReAct without additional control feedback.
 - Generated outputs are ignored by git.

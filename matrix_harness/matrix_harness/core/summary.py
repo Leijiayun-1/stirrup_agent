@@ -27,6 +27,26 @@ def summarize_results(results: list[RunResult]) -> dict[str, Any]:
             "avg_input_tokens": sum(item.token_usage.input for item in items) / len(items) if items else 0,
             "avg_output_tokens": sum(item.token_usage.output for item in items) / len(items) if items else 0,
             "avg_output_files": sum(len(item.output_files) for item in items) / len(items) if items else 0,
+            "avg_control_patches": (
+                sum((item.guard_metrics.control_patches if item.guard_metrics else 0) for item in items) / len(items)
+                if items
+                else 0
+            ),
+            "avg_helper_calls": (
+                sum((item.guard_metrics.helper_calls if item.guard_metrics else 0) for item in items) / len(items)
+                if items
+                else 0
+            ),
+            "avg_helper_input_tokens": (
+                sum((item.guard_metrics.helper_input_tokens if item.guard_metrics else 0) for item in items) / len(items)
+                if items
+                else 0
+            ),
+            "avg_helper_output_tokens": (
+                sum((item.guard_metrics.helper_output_tokens if item.guard_metrics else 0) for item in items) / len(items)
+                if items
+                else 0
+            ),
         }
     return summary
 
@@ -39,13 +59,14 @@ def compare_guard_delta(results: list[RunResult]) -> dict[str, Any]:
     deltas: dict[str, Any] = {}
     for (dataset, framework), groups in by_combo.items():
         off = groups.get("off", [])
-        semantic = groups.get("semantic", [])
-        if not off or not semantic:
+        if not off:
             continue
         key = f"{dataset}/{framework}"
         off_success = sum(1 for item in off if item.success) / len(off)
-        semantic_success = sum(1 for item in semantic if item.success) / len(semantic)
-        deltas[key] = {
-            "semantic_minus_off_success_rate": semantic_success - off_success,
-        }
-    return deltas
+        deltas[key] = {}
+        for guard, items in sorted(groups.items()):
+            if guard == "off" or not items:
+                continue
+            guard_success = sum(1 for item in items if item.success) / len(items)
+            deltas[key][f"{guard}_minus_off_success_rate"] = guard_success - off_success
+    return {key: value for key, value in deltas.items() if value}

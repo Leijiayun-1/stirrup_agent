@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from html import escape
+from pathlib import Path
 
 from .schemas import PromptPatch, RepairRequest, StateDelta, StateEntry, StateMutation
 from .state_store import SemanticStateStore
+from .validators import score_candidate_name
 
 
 class PromptRenderer:
@@ -108,20 +111,146 @@ class PromptRenderer:
             deliverable_lines.append(f"- {escape(' | '.join(detail_parts))}")
         if not deliverable_lines:
             deliverable_lines.append("- Use the final deliverable name, type, and constraints requested by the task prompt.")
+        delivery_status = self._render_delivery_status(store)
         return "\n".join(
             [
                 "<semantic_finalization_gate>",
+                "phase=delivery",
                 f"turn={turn_index}",
                 f"turns_remaining={turns_remaining}",
-                "Finalization phase is active. Do not start new content-level repair, broad refactoring, or exploratory validation.",
+                "Optimization phase is over; repair generation is disabled in this phase.",
+                "Priority order: final deliverable exists, required filename/extension/format are correct, file can be opened/listed, then small quality improvements only if time remains.",
+                "Do not start new content-level repair, broad refactoring, or exploratory validation.",
                 "Ignore any older pending repair request unless it directly blocks creating the final deliverable file.",
                 "Only do work needed to close the task: generate/export/convert the final file(s), ensure required basename and extension, verify files exist and can be opened/listed, then call finish with those exact relative paths.",
                 "If a near-final candidate exists, prefer renaming/copying/converting it over rebuilding content.",
+                delivery_status,
                 "Expected deliverable(s):",
                 *deliverable_lines,
                 "</semantic_finalization_gate>",
             ]
         )
+
+    def _render_delivery_status(self, store: SemanticStateStore) -> str:
+        generated_paths = self._env_list(store, "env.generated_files")
+        validated_paths = self._env_list(store, "env.finish.validated_paths")
+        missing_paths = self._env_list(store, "env.finish.missing_paths")
+        uploaded_names = {Path(path).name for path in self._env_list(store, "env.uploaded_files")}
+        expected_stems: list[str] = []
+        for deliverable in store.plan.deliverables:
+            expected_stems.extend([deliverable.name, *deliverable.expected_paths])
+        expected_extensions = self._expected_extensions(store)
+
+        candidates: list[tuple[int, str]] = []
+        for path_text in generated_paths:
+            score = score_candidate_name(
+                path_text,
+                input_names=uploaded_names,
+                expected_stems=expected_stems,
+                deliverables=store.plan.deliverables,
+            )
+            if score is not None:
+                candidates.append((score, path_text))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        format_candidates = [
+            path_text
+            for _score, path_text in candidates
+            if not expected_extensions or Path(path_text).suffix.lower() in expected_extensions
+        ]
+        validated_format_paths = [
+            path_text
+            for path_text in validated_paths
+            if not expected_extensions or Path(path_text).suffix.lower() in expected_extensions
+        ]
+        if validated_paths and not validated_format_paths:
+            status = "finish_validated_wrong_extension"
+            next_action = "convert_or_rename_validated_file_to_required_extension_then_finish_again"
+        elif validated_paths:
+            status = "finish_validated"
+            next_action = "call_finish_or_stop_if_already_done"
+        elif not generated_paths:
+            status = "no_generated_files"
+            next_action = "create_or_export_the_required_final_deliverable_file"
+        elif not candidates:
+            status = "no_ranked_deliverable_candidate"
+            next_action = "rename_or_export_a_final_file_matching_the_requested_deliverable"
+        elif expected_extensions and not format_candidates:
+            status = "candidate_wrong_extension"
+            next_action = "convert_or_export_candidate_to_required_extension_before_finish"
+        else:
+            status = "candidate_needs_finish_validation"
+            next_action = "verify_candidate_exists_and_is_openable_then_call_finish"
+
+        candidate_text = ", ".join(path for _score, path in candidates[:5]) or "none"
+        format_candidate_text = ", ".join(format_candidates[:5]) or "none"
+        expected_extension_text = ", ".join(expected_extensions) or "unspecified"
+        validated_text = ", ".join(validated_paths[:5]) or "none"
+        missing_text = ", ".join(missing_paths[:5]) or "none"
+        return "\n".join(
+            [
+                "<delivery_status>",
+                f"status={escape(status)}",
+                f"generated_files_count={len(generated_paths)}",
+                f"expected_extensions={escape(expected_extension_text)}",
+                f"candidate_files={escape(candidate_text)}",
+                f"format_candidate_files={escape(format_candidate_text)}",
+                f"validated_paths={escape(validated_text)}",
+                f"missing_paths={escape(missing_text)}",
+                f"next_action={escape(next_action)}",
+                "</delivery_status>",
+            ]
+        )
+
+    def _env_list(self, store: SemanticStateStore, name: str) -> list[str]:
+        entry = store.state_dict.get(name)
+        if entry is None or entry.category != "env_state":
+            return []
+        try:
+            parsed = json.loads(entry.value)
+        except json.JSONDecodeError:
+            parsed = entry.value
+        if isinstance(parsed, dict) and isinstance(parsed.get("paths"), list):
+            return [str(path) for path in parsed["paths"]]
+        if isinstance(parsed, list):
+            return [str(path) for path in parsed]
+        if isinstance(parsed, str) and parsed.strip():
+            return [parsed]
+        return []
+
+    def _expected_extensions(self, store: SemanticStateStore) -> list[str]:
+        format_extensions = {
+            "archive": [".zip"],
+            "audio": [".wav", ".mp3"],
+            "csv": [".csv"],
+            "document": [".docx"],
+            "excel": [".xlsx"],
+            "excel_workbook": [".xlsx"],
+            "image": [".png", ".jpg", ".jpeg"],
+            "pdf": [".pdf"],
+            "presentation": [".pptx"],
+            "slides": [".pptx"],
+            "spreadsheet": [".xlsx"],
+            "word": [".docx"],
+            "word_document": [".docx"],
+            "workbook": [".xlsx"],
+        }
+        extensions: set[str] = set()
+        for deliverable in store.plan.deliverables:
+            for value in deliverable.required_extensions:
+                extension = str(value).strip().lower()
+                if extension:
+                    extensions.add(extension if extension.startswith(".") else f".{extension}")
+            for value in [deliverable.name, *deliverable.expected_paths, deliverable.format]:
+                raw = str(value).strip().lower()
+                if not raw:
+                    continue
+                suffix = Path(raw).suffix.lower()
+                if suffix:
+                    extensions.add(suffix)
+                elif raw in format_extensions:
+                    extensions.update(format_extensions[raw])
+        return sorted(extensions)
 
     def _render_protocol(self) -> str:
         return "\n".join(

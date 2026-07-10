@@ -1,0 +1,737 @@
+\documentclass[letterpaper]{article} % DO NOT CHANGE THIS
+\usepackage[submission]{aaai2027}  % DO NOT CHANGE THIS
+% The serif, sans-serif, and monospaced fonts are loaded automatically by
+% aaai2027.sty. DO NOT add any font package.
+\usepackage[hyphens]{url}  % DO NOT CHANGE THIS
+\usepackage{graphicx} % DO NOT CHANGE THIS
+\urlstyle{rm} % DO NOT CHANGE THIS
+\def\UrlFont{\rm}  % DO NOT CHANGE THIS
+\usepackage{natbib}  % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\usepackage{caption} % DO NOT CHANGE THIS AND DO NOT ADD ANY OPTIONS TO IT
+\frenchspacing  % DO NOT CHANGE THIS
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{multirow}
+
+\pdfinfo{
+/TemplateVersion (2027.1)
+}
+
+\setcounter{secnumdepth}{0}
+
+\title{Task State Manager: Semantic-State-Constrained Agent Decoding for Long-Horizon Agents}
+\author{Anonymous Submission}
+\affiliations{}
+
+\begin{document}
+
+\maketitle
+
+
+\begin{abstract}
+Long-horizon tool-using agents repeatedly generate the next action or final output from the current context. The central failure mode is not merely missing context, but semantic state drift: the action or output violates task semantics already established by prior instructions and observations. Existing traces, summaries, and framework checkpoints may preserve information, but they do not impose structured constraints on which facts are current, which derived values are stale, or which deliverables remain unmet. We propose Task State Manager (TSM), a controller that converts a versioned semantic state table into semantic-state constraints before each agent turn. The controller plans task-level variables and rules, extracts semantic updates, records evidence and dependencies, performs dependency staleness propagation after overwrites, and emits compact constraints or targeted repair requests. We evaluate the controller inside Stirrup, a general tool-use scaffold without built-in semantic-state constraints, so that the effect of this constraint layer can be isolated from changes in the agent framework. The proposed experiments test whether explicit semantic-state constraints improve task quality, especially on tasks with high task-complexity scores, beyond unguarded execution and prompt-budget-matched reminders.
+\end{abstract}
+
+
+\section{Introduction}
+
+Large language model (LLM) agents increasingly solve tasks through an iterative loop of reasoning, tool calls, file inspection, code execution, and artifact submission. At each turn, the model generates a next action or a final answer from the available context. In long-horizon settings, this action generation must respect the task semantics already established by prior instructions and observations: active user constraints, facts read from files, derived values, dependencies between results, and final deliverable requirements.
+
+This paper studies semantic state drift in long-horizon tool-using agents. We define semantic state drift as a mismatch between the task semantics established by prior instructions and observations and the task semantics used by the agent in later actions or outputs. The mismatch can appear as a formatting rule that stops constraining the final artifact, an unsupported claim about an output file, a derived value that remains trusted after its source value changes, or a finish attempt that ignores an unmet deliverable constraint. These failures are not simply missing tool calls. They occur when action generation is insufficiently constrained by the current task semantics.
+
+Our key observation is that long-horizon task execution requires semantic-state constraints, not only more context. A raw trajectory can show what happened, and a summary can remind the model of selected facts, but neither directly specifies which values are current, which values are stale, which constraints remain active, or which actions are disallowed before completion. A versioned semantic state table exposes these validity relations, letting an external controller convert the current task state into constraints for the next agent turn.
+
+We propose Task State Manager (TSM), a controller that maintains such a state table outside the main agent and renders semantic-state constraints before each turn. Before execution, the manager produces a schema of variables, rules, phases, and deliverable constraints. During execution, it receives turn observations from the agent framework, extracts semantic updates, commits them into a versioned state store, audits state-rule consistency, and emits compact constraints or targeted repair requests. When an audit detects a violation, the repair request is grounded in specific variables and evidence rather than a generic self-correction instruction.
+
+TSM is not a new base model, benchmark, or agent framework. It is a task-scoped constraint layer evaluated here inside Stirrup. We use Stirrup because it provides a general tool-use loop, file and artifact handling, and model/tool orchestration, while leaving task-level semantic constraints unmanaged. This makes it a suitable baseline scaffold for asking whether explicit semantic-state constraints improve long-horizon task execution.
+
+The paper makes three contributions. First, it formulates long-horizon tool use as semantic-state-constrained action generation: task actions and final outputs should respect current facts, active constraints, evidence, dependencies, and deliverable obligations. Second, it introduces a controller that combines planning, extraction, dependency staleness propagation, auditing, constraint rendering, and targeted repair. Third, it presents an evaluation design that tests semantic-state constraints against unguarded execution, prompt-budget-matched reminders, task-complexity scaling, and component ablations across long-horizon tool-use benchmarks.
+
+
+\section{Related Work}
+
+\paragraph{Tool-Using and Engineering Agents.}
+Tool-using LLM agents combine language models with external actions such as browsing, code execution, retrieval, and file manipulation. ReAct interleaves reasoning and acting within a trajectory \cite{yao2023react}, Toolformer studies tool-use learning from self-supervised annotations \cite{schick2023toolformer}, and WebGPT demonstrates tool-assisted information seeking \cite{nakano2021webgpt}. Engineering-oriented systems such as SWE-agent and OpenHands emphasize agent-computer interfaces, sandbox interaction, and realistic software environments \cite{yang2024sweagent, wang2024openhands}. These systems improve how agents act in environments, but the task semantics needed across many turns are still primarily represented by messages, traces, or framework state.
+
+\paragraph{Trace Storage and Runtime Persistence.}
+Reflexion stores verbal feedback from prior failures to guide future decisions \cite{shinn2023reflexion}, while Voyager accumulates reusable skills and prior experience for open-ended exploration \cite{wang2023voyager}. Multi-agent and workflow frameworks such as AutoGen, LangChain, and LangGraph provide abstractions for agent coordination, message history, checkpointing, and graph persistence \cite{wu2023autogen, langchain2024memory, langgraph2024persistence}. These mechanisms are complementary to our work. They can preserve traces, user profiles, episodic feedback, or execution checkpoints, but they do not by themselves maintain which task-level variables are currently valid, which evidence supports them, which derived values are stale, or which repairs are required before finalization.
+
+\paragraph{State-Driven Agent Control.}
+State-machine and workflow-based agents organize execution into explicit stages or graph states. This line of work shows that agent reliability benefits from external structure. However, workflow state is usually control state: which node, phase, or branch is active. Task State Manager instead targets semantic state: which constraints, facts, intermediate results, environment claims, and deliverable requirements are currently valid. The distinction matters because semantic drift can occur even when the workflow state is correct. Our focus is operational: coupling a versioned task table to evidence-grounded state updates, dependency staleness, and prompt-level repair within an existing agent run.
+
+% \begin{table*}[t]
+% \centering
+% \small
+% \begin{tabular}{lcccc}
+% \toprule
+% Mechanism & Stores raw trajectory & Persists runtime state & Tracks semantic versions & Drives targeted repair \\
+% \midrule
+% Conversation history & Yes & No & No & No \\
+% Context summary & Partially & No & No & No \\
+% Framework checkpoint & Yes & Yes & No & No \\
+% Long-term memory store & Partially & No & Partially & No \\
+% Task State Manager & Yes & No & Yes & Yes \\
+% \bottomrule
+% \end{tabular}
+% \caption{Conceptual comparison of memory and persistence mechanisms. The contribution of Task State Manager is not storage alone, but task-scoped semantic state governance.}
+% \label{tab:memory_comparison}
+% \end{table*}
+
+\section{Method}
+
+\subsection{Problem Definition}
+
+Let a long-horizon tool-using task be specified by $x$. An agent produces a trajectory
+\[
+\tau = \{(m_t, a_t, o_t)\}_{t=1}^{T},
+\]
+where $m_t$ is the model message at turn $t$, $a_t$ is a set of tool actions, and $o_t$ is the corresponding observation. The agent must submit a final answer or artifact $y$. A standard agent conditions the next model call on a context $H_t$, typically containing the task, selected messages, tool outputs, and possibly a summary or framework checkpoint.
+
+We distinguish three forms of state that are often conflated. \emph{Conversation history} is the raw interaction log: user instructions, model messages, tool calls, and observations. \emph{Framework runtime state} is the execution state needed by a scaffold to resume or route computation, such as graph nodes, message buffers, tool handles, or checkpointed objects. \emph{Semantic state} is the current task-level meaning: active constraints, facts, intermediate results, dependencies, evidence, and deliverable requirements. TSM maintains the third form explicitly:
+\[
+H'_t = H_t \oplus P_t,\quad P_t = R(S_t, A, D_t),
+\]
+where $S_t$ is the versioned semantic state table, $A$ is the task plan, $D_t$ is the current repair decision, and $R$ renders state-derived constraints for the next turn. The manager does not replace the agent policy; it constrains the next action generation using the current semantic state.
+
+\subsection{Overview}
+
+TSM is an external controller around an existing agent loop. The planner creates a task-level schema of variables, rules, phases, and deliverable constraints. The extractor maps each turn observation into candidate semantic updates. The state store commits versioned updates, evidence, and dependency links. The auditor checks active rules and deliverable constraints against the current table. The decision module converts audit findings into repair actions. The renderer turns the current table and repair decisions into checkpoint, delta, and completion-time constraints.
+
+% Figure 1: Overall architecture of Task State Manager.
+% Shows agent loop, turn observation, planner, extractor, versioned state table,
+% auditor, repair decision, and state-conditioned prompt renderer.
+
+\begin{algorithm}[t]
+\caption{Task State Manager lifecycle}
+\label{alg:tsm}
+\begin{algorithmic}[1]
+\STATE Input: task specification $x$, maximum turns $T$
+\STATE $A \leftarrow \mathrm{Planner}(x)$
+\STATE $S_0 \leftarrow \mathrm{InitializeConstraintSchema}(A)$
+\FOR{$t=1$ to $T$}
+    \STATE $P_t \leftarrow \mathrm{RenderConstraints}(S_{t-1}, A, D_{t-1})$
+    \STATE Run one constrained agent turn with $H_t \oplus P_t$
+    \STATE $O_t \leftarrow$ assistant text, tool events, runtime signals, finish attempt
+    \STATE $E_t \leftarrow \mathrm{Extractor}(O_t, A, S_{t-1})$
+    \STATE $S'_t \leftarrow \mathrm{Commit}(S_{t-1}, E_t, O_t)$
+    \STATE $F_t \leftarrow \mathrm{Auditor}(S'_t, A, O_t)$
+    \STATE $D_t \leftarrow \mathrm{Decide}(F_t, S'_t)$
+    \STATE $S_t \leftarrow \mathrm{ApplyStateActions}(S'_t, D_t)$
+    \IF{finish attempt satisfies active constraints}
+        \STATE \textbf{return} final result
+    \ENDIF
+\ENDFOR
+\STATE \textbf{return} timeout result with final state snapshot
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Semantic State Representation}
+
+The central data structure is a table of semantic entries:
+\[
+S_t = \{s_i^t\}_{i=1}^{n},\quad
+s_i^t=(k_i, v_i, c_i, q_i, r_i, d_i, h_i, \sigma_i).
+\]
+Here $k_i$ is a canonical variable name, $v_i$ is its current value, $c_i$ is the category, $q_i$ is the confidence label, $r_i$ is a set of evidence references, $d_i$ is a set of upstream dependencies, $h_i$ is value history, and $\sigma_i$ is a status flag such as active, stale, disputed, or resolved. We use four categories: task constraints, data facts, intermediate results, and environment state. The table is a semantic state representation: unlike a trajectory log, it exposes the current value and validity of each variable.
+
+Every write creates a mutation record:
+\[
+\mu_t=(j, k, v^{-}, v^{+}, \rho, r, t),
+\]
+where $j$ is the new table version, $v^{-}$ and $v^{+}$ are the prior and new values, $\rho$ is the update reason, and $r$ are evidence references. Overwrites do not erase old values; they append to $h_i$ and increment the table version. This makes the table suitable for auditing: a later repair request can point to both the current value and the evidence that introduced it.
+
+% Figure 2: Versioned semantic state table.
+% Shows variables, versions, evidence refs, derived_from dependencies,
+% stale status, and value history.
+
+\subsection{State Tracking}
+
+At each turn, the extractor proposes a set of updates from assistant text, tool results, runtime signals, and finish metadata. The state store normalizes names, applies update modes, records mutations, and appends evidence. Evidence references can point to assistant claims, tool outputs, runtime-verified file observations, finish attempts, and extracted facts. Evidence separates what the model said from what the environment verified. When possible, runtime signals such as output file paths or validation events are given higher confidence than model self-report.
+
+Dependencies support dependency staleness propagation. If a variable $z$ was derived from $u$, and $u$ is overwritten at version $j$, then $z$ becomes stale unless it is recomputed or revalidated:
+\[
+\mathrm{stale}_j(z)=1 \quad \text{if} \quad u \in d_z \land \mathrm{version}(u)=j.
+\]
+This operation targets a common long-horizon failure: an agent updates an upstream fact but continues using a downstream calculation produced under the old value. By making stale status explicit, the manager can instruct the agent to recompute only the affected result rather than restart the whole task.
+
+\subsection{Audit and Targeted Repair}
+
+The planner maps the initial task into a plan artifact with task understanding, phases, planned variables, key rules, deliverable specifications, and risk flags. The plan is not a hidden answer. It is a schema for constraints: what should be tracked, which requirements must remain active, and which artifacts are required at completion.
+
+The auditor checks the active table against the plan and identifies actions, artifact claims, stale values, or finish attempts that violate the current semantic state. A finding contains a violated rule, severity, problem type, expected behavior, actual behavior, diagnosis, evidence references, affected variables, stale dependents, and a repair instruction. The auditor is invoked when the state changes or at configured checkpoints. This keeps repair decisions tied to concrete state transitions rather than to broad trajectory critique.
+
+Audit findings are mapped to four actions. \emph{Auto correction} commits low-risk corrections when evidence is runtime-verified. \emph{Targeted repair} queues a repair constraint for the next agent turn. \emph{Rollback} asks the agent to return to an earlier artifact or assumption when later work invalidated a core premise. \emph{Circuit breaker} stops repeated failing repair loops.
+
+The default policy favors targeted repair because many semantic failures require the agent to update an artifact, rerun a calculation, or change the final response. A repair request includes the expected condition, actual violation, diagnosis, repair instruction, evidence references, affected variables, stale dependents, and whether the agent may dispute the finding. This differs from generic reflection: the repair is a state-derived constraint localized to a versioned inconsistency in the state table.
+
+\subsection{Rendering State-Derived Constraints}
+
+The renderer converts state into compact constraints for the next turn. Full table injection at every turn is costly and can distract the model with stable facts. The manager therefore alternates between checkpoints and deltas:
+\[
+P_t =
+\begin{cases}
+C(S_t,A,D_t), & \mathrm{checkpoint}(t), \\
+\Delta(S_{t-1},S_t,A,D_t), & \mathrm{otherwise}.
+\end{cases}
+\]
+A checkpoint contains the current table, active rules, planned-variable progress, recent evidence, and pending repairs. A delta contains only mutations, newly added evidence, progress changes, and new repair constraints since the last rendered version. The implementation emits checkpoints at task start, fixed intervals, and recovery points; otherwise it emits deltas.
+
+\subsection{Framework Integration}
+
+The controller is inserted into the Stirrup loop at two points. Before a model call, Stirrup receives semantic-state constraints from the manager. After the turn, Stirrup sends assistant text, tool events, runtime signals, and finish metadata back to the manager. We use this boundary because it changes only the constraint layer while keeping the task prompt, tools, output collection, and grading interface fixed. The experiment harness is infrastructure: it standardizes task loading, outputs, and metrics for the Stirrup comparisons reported in this paper.
+
+
+
+\section{Experiments}
+
+\subsection{Experimental Setup}
+
+\paragraph{Agent Scaffolding.}
+All methods are reproduced on top of the same Stirrup scaffold. Stirrup provides the tool-use loop, workspace and file handling, artifact collection, and grading interface. We use it as a controlled scaffold rather than as a competing method: every method receives the same task prompt, input files, allowed tools, turn budget, output collection procedure, and evaluator. The only difference is the additional planning, critique, repair, or semantic-state constraint signal inserted into the agent loop.
+
+\paragraph{Benchmarks.}
+We evaluate on the full AgentIF-OneDay and GDPVal benchmarks. AgentIF-OneDay contains 104 file-based instruction-following tasks with an official judge. GDPVal contains 220 professional deliverable tasks evaluated with a rubric judge. Both benchmarks require agents to preserve multi-turn constraints, use files or tools, and submit final deliverables, making them suitable for testing semantic state drift. The planned model identifiers are \texttt{GLM-5.2}, \texttt{Qwen3.7 Plus}, \texttt{DeepSeek-V4-Flash}, and \texttt{Gemini 2.5 Flash-Lite}.
+
+% \begin{table}[!htbp]
+% \centering
+% \footnotesize
+% \setlength{\tabcolsep}{3pt}
+% \begin{tabular}{@{}lcp{0.92in}p{0.55in}@{}}
+% \toprule
+% \textbf{Dataset} & \textbf{\#Tasks} & \textbf{Task Type} & \textbf{Evaluator} \\
+% \midrule
+% AgentIF-OneDay & 104 & File-based instruction tasks & Official judge \\
+% GDPVal & 220 & Professional deliverables & Rubric judge \\
+% \bottomrule
+% \end{tabular}
+% \caption{Benchmark setup.}
+% \label{tab:dataset_setup}
+% \end{table}
+
+\paragraph{Baselines.}
+We select four representative agent-control methods for comparison and reproduce each of them within the same Stirrup loop. (1) \textsc{Base/ReAct} is the unguarded Stirrup agent with ReAct-style reasoning and acting \cite{yao2023react}; it receives no additional semantic-state constraints. (2) \textsc{Plan-and-Solve} adapts plan-first prompting \cite{wang2023planandsolve}: the initial plan supplies static guidance, but it is not updated as state changes. (3) \textsc{Reflexion} adapts verbal reinforcement and trajectory-level self-feedback \cite{shinn2023reflexion}; its feedback can influence later behavior, but it is not bound to specific state variables, evidence, or dependencies. (4) \textsc{CRITIC} adapts tool-interactive critiquing \cite{gou2023critic}; its validation feedback supplies local constraints on the current output or finish attempt. \textsc{TSM} is our full semantic-state constraint controller, also implemented on Stirrup, with planning, extraction, evidence tracking, dependency staleness propagation, auditing, targeted repair, and checkpoint/delta constraint rendering.
+
+\paragraph{Evaluation Metrics.}
+The primary metrics are completion rate, score fraction, and token overhead. Completion rate measures whether the agent reaches a final response with the required deliverable attempt. Score fraction is the rubric score divided by the maximum positive score and averaged across tasks and repeated runs. Token overhead measures additional prompt and helper-model tokens relative to the \textsc{Base/ReAct} condition under the same dataset, model, and task budget. Main results report method--model pairs on both benchmarks; diagnostic and ablation tables analyze whether TSM imposes evidence-grounded constraints, resolves stale dependencies, and converts audit findings into targeted repair constraints.
+
+
+% \subsection{Benchmarks and Infrastructure}
+
+% We evaluate on AgentIF-OneDay and GDPVal. AgentIF-OneDay contains realistic day-long instruction-following tasks involving files, tools, and multi-step deliverables. GDPVal contains professional tasks with prompts, reference files, rubric specifications, and deliverable files. The agent receives only task prompts and allowed input files. Rubrics and reference deliverables are reserved for evaluation.
+
+% The experimental harness provides dataset loaders, framework adapters, output collection, and grading entry points. For AgentIF-OneDay, it exports judge inputs compatible with the official LLM-as-judge scoring pipeline. For GDPVal, it implements a rubric-based LLM judge because the official evaluator is not integrated locally. These components are evaluation infrastructure rather than method contributions.
+\subsection{Main Results}
+
+Table~\ref{tab:main_results} evaluates whether TSM improves long-horizon task performance across datasets and model families under the same Stirrup scaffold. Rows are method--model pairs, and columns report completion, score fraction, and token overhead for each dataset.
+
+
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{ll|ccc|ccc}
+\toprule
+\multirow{2}{*}{\textbf{Model}}
+& \multirow{2}{*}{\textbf{Method}}
+& \multicolumn{3}{c|}{\textbf{AgentIF-OneDay}}
+& \multicolumn{3}{c}{\textbf{GDPVal}} \\
+\cmidrule(lr){3-5} \cmidrule(lr){6-8}
+&
+& \textbf{Completion ($\uparrow$)}
+& \textbf{Score ($\uparrow$)}
+& \textbf{Token OH (\%, $\downarrow$)}
+& \textbf{Completion ($\uparrow$)}
+& \textbf{Score ($\uparrow$)}
+& \textbf{Token OH (\%, $\downarrow$)} \\
+\midrule
+
+\multirow{5}{*}{GLM-5.2}
+& Base/ReAct & -- & -- & 0.0 & -- & -- & 0.0 \\
+& Plan-and-Solve & -- & -- & -- & -- & -- & -- \\
+& Reflexion & -- & -- & -- & -- & -- & -- \\
+& CRITIC & -- & -- & -- & -- & -- & -- \\
+& TSM(Ours) & -- & -- & -- & -- & -- & -- \\
+\midrule
+
+\multirow{5}{*}{Qwen3.7 Plus}
+& Base/ReAct & -- & -- & 0.0 & -- & -- & 0.0 \\
+& Plan-and-Solve & -- & -- & -- & -- & -- & -- \\
+& Reflexion & -- & -- & -- & -- & -- & -- \\
+& CRITIC & -- & -- & -- & -- & -- & -- \\
+& TSM(Ours) & -- & -- & -- & -- & -- & -- \\
+\midrule
+
+\multirow{5}{*}{DeepSeek-V4-Flash}
+& Base/ReAct & -- & -- & 0.0 & -- & -- & 0.0 \\
+& Plan-and-Solve & -- & -- & -- & -- & -- & -- \\
+& Reflexion & -- & -- & -- & -- & -- & -- \\
+& CRITIC & -- & -- & -- & -- & -- & -- \\
+& TSM(Ours) & -- & -- & -- & -- & -- & -- \\
+\midrule
+
+\multirow{5}{*}{Gemini 2.5 Flash-Lite}
+& Base/ReAct & -- & -- & 0.0 & -- & -- & 0.0 \\
+& Plan-and-Solve & -- & -- & -- & -- & -- & -- \\
+& Reflexion & -- & -- & -- & -- & -- & -- \\
+& CRITIC & -- & -- & -- & -- & -- & -- \\
+& TSM(Ours) & -- & -- & -- & -- & -- & -- \\
+
+\bottomrule
+\end{tabular}
+}
+\caption{Main results under the same Stirrup framework. Completion reports the fraction of tasks that produce a valid final submission, and Score Fraction reports task-level scores averaged across repeated runs. Token OH denotes the relative token overhead compared with the Base/ReAct baseline under the same model and dataset.}
+\label{tab:main_results}
+\end{table*}
+% \subsection{Main Performance Study}
+
+% The main performance study fixes the framework to Stirrup and evaluates AgentIF-OneDay and GDPVal. For each dataset, model, and condition, the task prompt, input files, allowed tools, maximum turn budget, output collection procedure, and grading interface are held constant. Each task is executed under two conditions: \textsc{Off}, the unguarded Stirrup loop, and \textsc{TSM}, the same loop augmented with Task State Manager. Thus, the comparison isolates the effect of the semantic state controller rather than changes in the model, tools, or evaluator. The model families are GPT, DeepSeek, GLM, and Qwen; the planned model identifiers are \texttt{gpt-5.5}, \texttt{deepseek-v4-flash}, \texttt{glm-5.2}, and \texttt{qwen3.7-max}.
+
+% \begin{table*}[t]
+% \centering
+% \small
+% \begin{tabular}{llcccccc}
+% \toprule
+% Dataset & Model & Off Score & TSM Score & $\Delta$ & Off Comp. & TSM Comp. & Token OH \\
+% \midrule
+% AgentIF-OneDay & gpt-5.5 &  &  &  &  &  &  \\
+% AgentIF-OneDay & deepseek-v4-flash &  &  &  &  &  &  \\
+% AgentIF-OneDay & glm-5.2 &  &  &  &  &  &  \\
+% AgentIF-OneDay & qwen3.7-max &  &  &  &  &  &  \\
+% GDPVal & gpt-5.5 &  &  &  &  &  &  \\
+% GDPVal & deepseek-v4-flash &  &  &  &  &  &  \\
+% GDPVal & glm-5.2 &  &  &  &  &  &  \\
+% GDPVal & qwen3.7-max &  &  &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Main performance study on AgentIF-OneDay and GDPVal. Stirrup, task inputs, tool permissions, execution budget, and grading are fixed; only the model family and manager condition vary. Token OH denotes token overhead relative to the corresponding \textsc{Off} run.}
+% \label{tab:main_results}
+% \end{table*}
+
+% Table~\ref{tab:primary_model} reports the primary DeepSeek configuration used for the detailed mechanism and ablation analyses. This table uses the same execution and grading setup as Table~\ref{tab:main_results}, but focuses on the \textsc{Off} versus \textsc{TSM} comparison for a single model so that the score and completion differences can be read directly.
+
+% \begin{table}[t]
+% \centering
+% \small
+% \begin{tabular}{lcccc}
+% \toprule
+% Dataset & Off & TSM & $\Delta$ & Comp. $\Delta$ \\
+% \midrule
+% AgentIF-OneDay &  &  &  &  \\
+% GDPVal &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Primary-model performance comparison with \texttt{deepseek-v4-flash}. The setup matches the main performance study, and the table reports the direct change from \textsc{Off} to \textsc{TSM}.}
+% \label{tab:primary_model}
+% \end{table}
+
+% \subsection{Memory and State Baselines}
+
+% The memory-baseline experiment compares Task State Manager with alternative memory mechanisms inside the same Stirrup loop. All conditions use \texttt{deepseek-v4-flash} and the same dataset loaders, tool permissions, turn budget, output collection, and grading procedure as the main performance study. The only changed component is the information retained and injected between turns. The baselines are: \textsc{Lang-Summary}, a running natural-language summary injected before each turn; \textsc{Lang-Profile}, a JSON-style semantic profile with constraints, facts, progress, and deliverables; and \textsc{MAGE-Style Tree}, an execution-tree memory inspired by MAGE, using an active root-to-current path summary and branch-level failure hints. We do not claim to use an official MAGE component unless official code is ported to this setting.
+
+% \begin{table*}[t]
+% \centering
+% \small
+% \begin{tabular}{llccccc}
+% \toprule
+% Dataset & Method & Score & Completion & Valid Artifact & Turns & Tokens \\
+% \midrule
+% AgentIF-OneDay & Off &  &  &  &  &  \\
+% AgentIF-OneDay & Lang-Summary &  &  &  &  &  \\
+% AgentIF-OneDay & Lang-Profile &  &  &  &  &  \\
+% AgentIF-OneDay & MAGE-Style Tree &  &  &  &  &  \\
+% AgentIF-OneDay & TSM &  &  &  &  &  \\
+% GDPVal & Off &  &  &  &  &  \\
+% GDPVal & Lang-Summary &  &  &  &  &  \\
+% GDPVal & Lang-Profile &  &  &  &  &  \\
+% GDPVal & MAGE-Style Tree &  &  &  &  &  \\
+% GDPVal & TSM &  &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Memory and state-method comparison on AgentIF-OneDay and GDPVal under the same Stirrup execution loop. All runs use \texttt{deepseek-v4-flash}; only the between-turn memory or state mechanism changes.}
+% \label{tab:memory_baselines}
+% \end{table*}
+
+% We also evaluate the quality of the memory objects or state snapshots produced by each method. Snapshot quality is measured at the same configured checkpoints for all methods. The metrics are active-constraint recall, obsolete-fact suppression, deliverable awareness, and evidence support. These metrics test whether a memory representation preserves current task requirements, avoids carrying forward overwritten facts, tracks outstanding deliverables, and grounds claims in observed evidence.
+
+% \begin{table}[t]
+% \centering
+% \small
+% \begin{tabular}{lcccc}
+% \toprule
+% Method & Constr. & Obsol. & Deliv. & Evid. \\
+% \midrule
+% Summary &  &  &  &  \\
+% Profile &  &  &  &  \\
+% Tree &  &  &  &  \\
+% TSM &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Memory snapshot quality. Columns denote active-constraint recall, obsolete-fact suppression, deliverable awareness, and evidence support. Snapshots are sampled from the same checkpoint positions across methods.}
+% \label{tab:memory_quality}
+% \end{table}
+
+% \subsection{Metrics and Mechanism Analysis}
+
+% The primary task metric is score fraction: rubric score divided by maximum positive score, averaged over tasks. We also report completion rate, valid-artifact rate, number of turns, number of tool calls, total agent tokens, manager helper tokens, and wall-clock time. Completion measures whether the agent reaches a final response with the required deliverable attempt. Valid-artifact rate measures whether the expected files or structured outputs are produced and readable by the grader. Token overhead is computed by comparing a managed run with the corresponding unmanaged run under the same dataset, model, and task budget.
+
+% Mechanism metrics test whether the controller is actually maintaining and repairing semantic state. These metrics are computed for \textsc{TSM} runs and include repair requests per task, effective repair rate, stale events per task, stale resolution rate, checkpoint patches, delta patches, state variables, evidence records, planned-variable satisfaction, turns, tool calls, and token overhead. A repair is counted as effective if a subsequent turn updates the referenced state variable, modifies the relevant artifact, recomputes or revalidates a stale variable, or changes a finish attempt so that the referenced finding is resolved.
+
+% \begin{table*}[t]
+% \centering
+% \small
+% \begin{tabular}{lcccccccc}
+% \toprule
+% Dataset & Repairs & Repair Eff. & Stale & Stale Res. & Vars & Evid. & Turns & Tool Calls \\
+% \midrule
+% AgentIF-OneDay &  &  &  &  &  &  &  &  \\
+% GDPVal &  &  &  &  &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Mechanism metrics for Task State Manager on AgentIF-OneDay and GDPVal with \texttt{deepseek-v4-flash}. These metrics summarize how often the guard creates repair requests, marks stale dependencies, resolves findings, and records semantic variables and evidence.}
+% \label{tab:mechanism}
+% \end{table*}
+
+% \subsection{Ablations}
+
+% The ablation study isolates which parts of the state controller matter. It uses the same Stirrup framework, \texttt{deepseek-v4-flash} model, task inputs, tool permissions, turn budget, output collection, and grading setup as the primary-model performance comparison. \textsc{Full TSM} is the reference condition. \textsc{State Only} keeps planning, extraction, the state table, and prompt patches but disables the auditor, and therefore suppresses targeted repair. This tests whether maintaining structured state is sufficient without explicit inconsistency detection. \textsc{Checkpoint Every Turn} keeps the full controller but injects complete state snapshots instead of compact deltas. This tests whether the rendering policy improves task performance and token efficiency. Additional ablations, if budget permits, remove finalization repair suppression, dependency staleness propagation, or evidence references.
+
+% \begin{table*}[t]
+% \centering
+% \small
+% \begin{tabular}{llcccccc}
+% \toprule
+% Dataset & Condition & Score & Completion & Valid Artifact & Repair Eff. & Turns & Manager Tokens \\
+% \midrule
+% AgentIF-OneDay & Full TSM &  &  &  &  &  &  \\
+% AgentIF-OneDay & State Only &  &  &  & -- &  &  \\
+% AgentIF-OneDay & Checkpoint Every Turn &  &  &  &  &  &  \\
+% GDPVal & Full TSM &  &  &  &  &  &  \\
+% GDPVal & State Only &  &  &  & -- &  &  \\
+% GDPVal & Checkpoint Every Turn &  &  &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Ablation study for Task State Manager on AgentIF-OneDay and GDPVal. All conditions use Stirrup and \texttt{deepseek-v4-flash}; each row changes only the specified guard component relative to \textsc{Full TSM}.}
+% \label{tab:ablations}
+% \end{table*}
+
+% \subsection{Current Result Entries}
+
+% The current draft contains completed result entries for GDPVal under both \textsc{Off} and \textsc{TSM}, and for AgentIF-OneDay under \textsc{Off}. These entries use the same Stirrup setup described above. On GDPVal, Task State Manager improves the mean score fraction from 0.6861 to 0.7093, while completion rate remains 0.90. On AgentIF-OneDay, the unguarded Stirrup baseline has mean score fraction 0.4193 and completion rate 0.50; the corresponding \textsc{TSM} entry is left blank until the run is graded.
+
+% \begin{table}[t]
+% \centering
+% \small
+% \begin{tabular}{lccc}
+% \toprule
+% Dataset & Cond. & Score & Compl. \\
+% \midrule
+% GDPVal & Off & 0.6861 & 0.90 \\
+% GDPVal & TSM & 0.7093 & 0.90 \\
+% AgentIF-OneDay & Off & 0.4193 & 0.50 \\
+% AgentIF-OneDay & TSM &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Current inserted result entries under the Stirrup performance setup. Blank cells indicate conditions whose graded values have not yet been inserted into this draft.}
+% \label{tab:current_results}
+% \end{table}
+
+% For the GDPVal \textsc{TSM} run, the state controller records an average of 29.08 state variables, 9.36 planned variables, 7.02 satisfied planned variables, 21.40 evidence records, 7.90 repair requests, 6.16 stale events, 0.54 rollback events, 3.08 circuit-breaker events, 2.68 checkpoint patches, and 14.50 delta patches per task. These numbers indicate that the guard is actively maintaining and revising semantic state rather than merely appending static reminders.
+
+% \subsection{Qualitative Analysis Plan}
+
+% The qualitative analysis will examine trajectories where the guard changes the agent's behavior. In constraint-retention cases, we will compare whether the guarded agent preserves format, unit, field, or attachment requirements that the unguarded agent omits. In stale-dependency cases, we will trace an upstream overwrite and verify that downstream values are recomputed before use. In deliverable-validation cases, we will inspect whether runtime signals and repair requests prevent invalid finish attempts. We will also analyze regressions, especially tasks where over-repair, repeated circuit breaking, or excessive state injection may reduce task quality.
+
+% \subsection{Prompt-Budget and Structured-State Controls}
+
+
+% This experiment addresses two alternative explanations. First, TSM may improve performance simply because it adds more prompt tokens. Second, a much simpler structured state representation may be sufficient, without versions, evidence, dependency staleness, or targeted repair. We therefore compare four conditions on the full AgentIF-OneDay and GDPVal benchmarks with the same Stirrup scaffold and \texttt{deepseek-v4-flash}. \textsc{Off} is the unguarded loop. \textsc{Budgeted Reminder} adds a generic checklist matched to the average TSM patch length. The checklist is fixed across tasks except for task names and reminds the model to preserve constraints, verify deliverables, check file paths, avoid stale assumptions, and review prior observations; it does not store or update task-specific state. \textsc{Profile-Only} maintains a JSON-style profile with four fields: \texttt{constraints}, \texttt{facts}, \texttt{progress}, and \texttt{deliverables}. The profile is regenerated after each turn from the current conversation and injected before the next model call, but it has no version history, evidence references, dependency graph, dependency staleness propagation, auditor, or repair requests. The profile-regeneration call is counted as manager-side computation under the same accounting used for TSM. \textsc{TSM} receives the full versioned semantic state patch. If TSM outperforms both controls, the gain is not explained by prompt length or by generic structured state alone.
+
+% \begin{table}[!htbp]
+% \centering
+% \footnotesize
+% \setlength{\tabcolsep}{3pt}
+% \begin{tabular}{@{}llccc@{}}
+% \toprule
+% \textbf{Dataset} & \textbf{Condition} & \textbf{Score ($\uparrow$)} & \textbf{Comp. ($\uparrow$)} & \textbf{Agent Token OH ($\downarrow$)} \\
+% \midrule
+% \multirow{4}{*}{AgentIF}
+% & Off &  &  & -- \\
+% & Budgeted &  &  &  \\
+% & Profile-Only &  &  &  \\
+% & TSM &  &  &  \\
+% \addlinespace[2pt]
+% \midrule
+% \multirow{4}{*}{GDPVal}
+% & Off &  &  & -- \\
+% & Budgeted &  &  &  \\
+% & Profile-Only &  &  &  \\
+% & TSM &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Prompt-budget and structured-state controls with Stirrup and \texttt{deepseek-v4-flash}. Agent Token OH measures only extra tokens injected into the main agent context. Budgeted matches TSM patch length; Profile-Only injects a simple task-specific JSON profile without versions, evidence, dependency staleness propagation, or repair.}
+% \label{tab:control_baselines}
+% \end{table}
+
+
+
+
+
+
+
+
+\subsection{Analysis}
+
+The main results test whether TSM improves task outcomes. We further analyze whether its state-derived constraints affect agent behavior. First, if the constraint layer addresses semantic state drift, its advantage should grow as tasks impose more active constraints, evidence-backed facts, intermediate values, overwrite opportunities, and deliverable obligations. Second, the injected control artifact should cover active task constraints rather than only offering generic reasoning advice. Third, after a state-changing event, the constraints should prevent reuse of stale downstream references. We close with repair-constraint and case analyses that make these aggregate trends concrete.
+
+\paragraph{Does TSM help more as task complexity increases?}
+This analysis asks whether TSM helps more as task complexity increases. We compute a task-complexity score from task inputs only, before seeing any model output. For task $i$, let $c_i$, $e_i$, $d_i$, $o_i$, and $r_i$ denote the counts of persistent constraints, evidence-backed facts, derived or intermediate values, overwrite opportunities, and required deliverables. Each feature is log-scaled and normalized within dataset $B$:
+\[
+\begin{aligned}
+\tilde{x}_i &=
+\frac{\log(1+x_i)-\min_{j\in B}\log(1+x_j)}
+{\max_{j\in B}\log(1+x_j)-\min_{j\in B}\log(1+x_j)+\epsilon},\\
+q_i &= \frac{1}{5}\sum_{x\in\{c,e,d,o,r\}}\tilde{x}_i .
+\end{aligned}
+\]
+We bucket tasks into low, medium, and high complexity groups by dataset-specific tertiles of $q_i$. For each bucket, Table~\ref{tab:state_pressure} reports the average gain of TSM over the strongest non-TSM baseline:
+\[
+\begin{aligned}
+\Delta\mathrm{Comp} &= \mathrm{Comp}(\mathrm{TSM}) - \mathrm{Comp}(\mathrm{BestBase}),\\
+\Delta\mathrm{Score} &= \mathrm{Score}(\mathrm{TSM}) - \mathrm{Score}(\mathrm{BestBase}).
+\end{aligned}
+\]
+A monotonic increase from low to high complexity would support the claim that TSM is most useful when the constraint burden becomes difficult to satisfy from raw context alone.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+\multirow{2}{*}{\textbf{Complexity}} & \multicolumn{4}{c}{\textbf{AgentIF-OneDay}} & \multicolumn{4}{c}{\textbf{GDPVal}} \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+& \textbf{\#Tasks} & \textbf{Best Base} & \textbf{Avg. $\Delta$Comp.} & \textbf{Avg. $\Delta$Score} & \textbf{\#Tasks} & \textbf{Best Base} & \textbf{Avg. $\Delta$Comp.} & \textbf{Avg. $\Delta$Score} \\
+\midrule
+Low &  &  &  &  &  &  &  &  \\
+Medium &  &  &  &  &  &  &  &  \\
+High &  &  &  &  &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Performance change by task-complexity score. \#Tasks is the number of benchmark tasks in each complexity bucket. Best Base is the strongest non-TSM method in the same dataset, model, and complexity bucket. Positive deltas favor TSM.}
+\label{tab:state_pressure}
+\end{table*}
+
+A possible concern is that the task-complexity score may simply restate the hypothesis. We therefore validate it against trajectory diagnostics that are not used to define $q_i$: stale events, dependency edges, repair requests, and correction events. Table~\ref{tab:pressure_validation} reports Spearman correlations between input-derived task-complexity score and these observed diagnostics. Positive correlations support $q_i$ as a proxy for real state-maintenance burden rather than an outcome-tuned score.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Stale} & \textbf{Deps.} & \textbf{Repairs} & \textbf{Correct.} \\
+\midrule
+AgentIF-OneDay &  &  &  &  \\
+GDPVal &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{External validation of the task-complexity score. Entries are Spearman correlations between input-derived task-complexity score $q_i$ and observed trajectory diagnostics.}
+\label{tab:pressure_validation}
+\end{table}
+
+\paragraph{Do the injected constraints retain the task requirements?}
+A lighter way to test the constraint signal is to ask whether the method keeps explicit task constraints visible. We extract persistent constraints from the initial task prompt, including format rules, units, required fields, path or naming requirements, prohibited actions, and required artifacts. These constraints are known before the run and do not require reconstructing a full gold state from future trajectory information.
+
+At 25\%, 50\%, and the pre-final turn, a blinded LLM judge sees only the method-specific control artifact: an empty artifact for Base/ReAct, the plan or checklist for Plan-and-Solve, reflection text for Reflexion, critique or validation feedback for CRITIC, and the semantic-state constraints for TSM. The judge marks which prompt constraints are explicitly represented. Precision is the fraction of extracted mentions that match prompt constraints; recall is the fraction of prompt constraints recovered by the control artifact; F1 is their harmonic mean. If a task contains more constraints than the per-task cap, constraints are selected by a fixed canonical order.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Method} & \textbf{\#Checkpoints} & \textbf{Precision} & \textbf{Recall} & \textbf{F1} \\
+\midrule
+\multirow{5}{*}{AgentIF-OneDay}
+& Base/ReAct &  &  &  &  \\
+& Plan-and-Solve &  &  &  &  \\
+& Reflexion &  &  &  &  \\
+& CRITIC &  &  &  &  \\
+& TSM &  &  &  &  \\
+\midrule
+\multirow{5}{*}{GDPVal}
+& Base/ReAct &  &  &  &  \\
+& Plan-and-Solve &  &  &  &  \\
+& Reflexion &  &  &  &  \\
+& CRITIC &  &  &  &  \\
+& TSM &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Constraint retention in method-specific control artifacts. \#Checkpoints counts sampled trajectory checkpoints. Precision is the fraction of extracted constraint mentions in the control artifact that match persistent constraints from the task prompt; Recall is the fraction of persistent prompt constraints recovered from the artifact; F1 is their harmonic mean.}
+\label{tab:constraint_retention}
+\end{table*}
+
+\paragraph{Does TSM recover after state-changing events?}
+We next analyze moments where semantic state changes during execution. A stale event occurs when an upstream value, file, path, or tool-observed fact is overwritten or revised after it has already been referenced. Such events are detected from versioned TSM records, tool outputs, file hashes, and normalized artifact paths; the same task positions are then inspected in the corresponding baseline trajectories. This keeps the analysis tied to naturally occurring runs while still focusing on the failure mode TSM is designed to address.
+
+For each event, we inspect the next $k=3$ agent turns. Downstream Update@3 is one when the agent recomputes, revalidates, or updates a dependent reference within the window. Stale Reuse Rate is the fraction of events for which later text, tool arguments, final output, or submitted artifacts reuse the obsolete value. Recovery@3 is one only when the window contains a downstream update and no stale reuse. Latency is the average number of turns to the first downstream update among recovered events.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{Method} & \textbf{\#Events} & \textbf{Downstream Update@3} & \textbf{Stale Reuse Rate} & \textbf{Recovery@3} & \textbf{Latency} \\
+\midrule
+\multirow{3}{*}{AgentIF-OneDay}
+& Base/ReAct &  &  &  &  &  \\
+& Reflexion &  &  &  &  &  \\
+& TSM &  &  &  &  &  \\
+\midrule
+\multirow{3}{*}{GDPVal}
+& Base/ReAct &  &  &  &  &  \\
+& Reflexion &  &  &  &  &  \\
+& TSM &  &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Recovery after stale events. \#Events counts upstream overwrites or revisions found in task trajectories. Downstream Update@3 is the fraction of events followed by recomputation, revalidation, or update of a dependent reference within three agent turns. Stale Reuse Rate is the fraction followed by reuse of the obsolete value, path, artifact hash, or derived claim. Recovery@3 requires Downstream Update@3 and no stale reuse in the same window. Latency is the mean turns to first downstream update over recovered events.}
+\label{tab:stale_event_recovery}
+\end{table*}
+
+\paragraph{Are repair signals grounded and specific enough to act on?}
+The stale-event analysis measures whether agents recover after state changes. We also inspect whether the repair constraints they receive are specific enough to guide repair. For Reflexion, we treat reflective feedback as correction signals; for CRITIC, critique and validation feedback; for TSM, audit findings and targeted repair requests. Evidence-linked signals cite a tool output, file, runtime signal, or state evidence record. Specific Target signals name a concrete variable, artifact, path, deliverable, or rule. Generic Feedback signals contain broad advice without any concrete evidence reference or repair target.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Method} 
+& \textbf{\#Signals (repair attempts)} 
+& \textbf{Evidence-linked (\%)} 
+& \textbf{Specific Target (\%)} 
+& \textbf{Generic Feedback (\% ↓)} \\
+\midrule
+Reflexion &  &  &  &  \\
+CRITIC    &  &  &  &  \\
+TSM       &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Repair signal quality. \#Signals counts repair or correction signals. Evidence-linked is the fraction citing a tool output, file path, runtime signal, artifact hash, or state evidence record. Specific Target is the fraction naming a concrete variable, artifact, path, deliverable, rule, or stale dependent. Generic Feedback is the fraction giving broad advice without an evidence reference or concrete repair target.}
+\label{tab:repair_specificity}
+\end{table*}
+
+\paragraph{End-to-End Trajectory-level Behavior of TSM}
+Finally, we examine a small number of high-complexity trajectories to connect the aggregate metrics to concrete behavior under constraints. Table~\ref{tab:case_studies} reports cases selected after running the main experiments: one where TSM prevents reuse of a stale dependency that Base/ReAct continues to use, and one where Reflexion emits broad feedback but does not repair the concrete state violation. Each case records the state-changing event, the baseline behavior, the TSM repair, and the final effect on the deliverable.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{Case} & \textbf{State Change} & \textbf{Baseline Behavior} & \textbf{TSM Behavior} & \textbf{Final Effect} \\
+\midrule
+Stale dependency &  &  &  &  \\
+Generic repair &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Qualitative cases from high-complexity tasks. Each entry summarizes a real trajectory segment with the task ID and key turns in the corresponding cells.}
+\label{tab:case_studies}
+\end{table*}
+
+\subsection{Ablation Study}
+
+The ablation study isolates three mechanisms that distinguish TSM from a structured task ledger and turn it into a constraint layer: evidence grounding, dependency staleness propagation, and audit-driven control. All ablations use the same Stirrup scaffold, \texttt{deepseek-v4-flash}, and the full AgentIF-OneDay and GDPVal benchmarks.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\multirow{2}{*}{\textbf{Method}} & \multicolumn{2}{c}{\textbf{AgentIF-OneDay}} & \multicolumn{2}{c}{\textbf{GDPVal}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+& \textbf{Completion ($\uparrow$)} & \textbf{Score ($\uparrow$)} & \textbf{Completion ($\uparrow$)} & \textbf{Score ($\uparrow$)} \\
+\midrule
+Full TSM &  &  &  &  \\
+w/o Evidence Ledger &  &  &  &  \\
+w/o Dependency Staleness Propagation &  &  &  &  \\
+w/o Auditor-Decision &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Ablation study of the three core TSM mechanisms. Completion reports the fraction of tasks that produce a valid final submission, and Score reports average score fraction. w/o Evidence Ledger removes evidence records and evidence references from state updates and repair prompts while keeping state values. w/o Dependency Staleness Propagation keeps versioned overwrites but does not mark dependent variables stale after upstream changes. w/o Auditor-Decision disables audit findings, control decisions, and targeted repair requests while keeping planning, extraction, state updates, and state rendering. All variants use the same Stirrup scaffold and \texttt{deepseek-v4-flash}.}
+\label{tab:ablation}
+\end{table*}
+
+\section{Conclusion}
+
+Task State Manager addresses a specific failure mode of long-horizon tool-using agents: semantic state drift, where the facts, constraints, derived values, and deliverable obligations used by the agent diverge from the current task semantics. The proposed controller converts a versioned state table with evidence, dependencies, and dependency staleness propagation into compact semantic-state constraints and targeted repair requests. In this paper, Stirrup serves as the controlled baseline scaffold for isolating this semantic-state layer. The remaining empirical work is to fill the open entries for the planned main results, task-complexity scaling, and component ablations.
+
+
+\appendix
+
+
+
+\section{Semantic State Diagnostics}
+
+The main experiments evaluate whether semantic-state constraints improve task outcomes. We additionally track diagnostic counters for \textsc{TSM} runs to verify that the controller performs the constraint-maintenance operations described in Algorithm~\ref{alg:tsm}. These diagnostics are not used as primary evidence of task success; they are sanity checks that the controller creates explicit task variables, grounds them in observations, detects dependency staleness, and turns audit findings into resolved repair obligations. All diagnostics are computed on the same Stirrup runs with \texttt{deepseek-v4-flash}.
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Dataset} & \textbf{State Vars.} & \textbf{Evidence Refs.} & \textbf{Stale Events} & \textbf{Stale Res. ($\uparrow$)} & \textbf{Repairs} & \textbf{Repair Res. ($\uparrow$)} \\
+\midrule
+AgentIF-OneDay &  &  &  &  &  &  \\
+GDPVal &  &  &  &  &  &  \\
+\bottomrule
+\end{tabular}
+\caption{Semantic-state diagnostics for TSM. State Vars. and Evidence Refs. measure whether the controller materializes task semantics and grounds them in observations. Stale Events and Stale Res. measure dependency-validity tracking. Repairs and Repair Res. measure whether audit findings lead to resolved repair obligations.}
+\label{tab:semantic_state_diagnostics}
+\end{table*}
+
+
+% \section{Deployment Cost Accounting}
+% \label{sec:deployment_cost}
+
+% Agent-token overhead alone does not measure the full deployment cost of a managed run. It counts only the extra prompt tokens inserted into the main agent context. We therefore separately report manager-side computation: extra helper-model calls, helper input/output tokens, and wall-clock time relative to the corresponding \textsc{Off} run. For \textsc{TSM}, manager-side computation includes planner, extractor, and auditor calls. For \textsc{Profile-Only}, it includes the profile-updater call used to regenerate the JSON profile after each turn. \textsc{Budgeted Reminder} has no helper-model calls because it injects a fixed reminder string.
+
+% \begin{table*}[t]
+% \centering
+% \footnotesize
+% \setlength{\tabcolsep}{3pt}
+% \begin{tabular}{@{}llccccc@{}}
+% \toprule
+% \textbf{Dataset} & \textbf{Condition} & \begin{tabular}[c]{@{}c@{}}\textbf{Agent Token}\\\textbf{OH ($\downarrow$)}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{Guard}\\\textbf{Calls ($\downarrow$)}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{Guard}\\\textbf{Tokens ($\downarrow$)}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{Total Token}\\\textbf{OH ($\downarrow$)}\end{tabular} & \begin{tabular}[c]{@{}c@{}}\textbf{Wall-clock}\\\textbf{$\Delta$ ($\downarrow$)}\end{tabular} \\
+% \midrule
+% \multirow{3}{*}{AgentIF-OneDay}
+% & Budgeted &  & 0 & 0 &  &  \\
+% & Profile-Only &  &  &  &  &  \\
+% & TSM &  &  &  &  &  \\
+% \addlinespace[2pt]
+% \midrule
+% \multirow{3}{*}{GDPVal}
+% & Budgeted &  & 0 & 0 &  &  \\
+% & Profile-Only &  &  &  &  &  \\
+% & TSM &  &  &  &  &  \\
+% \bottomrule
+% \end{tabular}
+% \caption{Deployment cost accounting with Stirrup and \texttt{deepseek-v4-flash}. Agent Token OH counts additional tokens inserted into the main agent prompt. Manager Calls and Manager Tokens count separate helper-model calls and their input/output tokens. Total Token OH is Agent Token OH plus Manager Tokens. Wall-clock $\Delta$ is measured relative to the corresponding \textsc{Off} run.}
+% \label{tab:deployment_cost}
+% \end{table*}
+
+
+\bibliography{aaai2027}
+
+\end{document}

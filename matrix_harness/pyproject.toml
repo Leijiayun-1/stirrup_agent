@@ -1,7 +1,7 @@
 [project]
 name = "matrix-harness"
 version = "0.1.0"
-description = "Dataset/framework/semantic-guard matrix experiment harness."
+description = "Stirrup-based long-horizon agent experiment harness."
 requires-python = ">=3.12"
 dependencies = [
   "task-semantic-guard",
@@ -31,13 +31,6 @@ grade = [
   "playwright>=1.40.0",
   "pdf2image>=1.16.0",
 ]
-langgraph = [
-  "langgraph",
-]
-openai-agents = [
-  "openai-agents",
-]
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["matrix_harness*"]

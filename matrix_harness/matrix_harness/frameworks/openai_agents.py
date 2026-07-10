@@ -42,6 +42,9 @@ class OpenAIAgentsAdapter:
                 "Install the openai-agents extra before running --framework openai_agents."
             ) from exc
 
+        if config.guard not in {"off", "semantic"}:
+            raise RuntimeError(f"{self.__class__.__name__} supports only guard=off or guard=semantic; got {config.guard}.")
+
         if not config.use_local:
             raise RuntimeError("OpenAIAgentsAdapter currently supports local code execution only. Re-run with --local.")
 
